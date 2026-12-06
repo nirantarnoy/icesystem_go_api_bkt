@@ -83,8 +83,18 @@ func (db *orderRepository) CreateOrder(order entity.OrderCreate) entity.OrderCre
 	order_master.OrderDate2 = time.Now()
 	order_master.OrderShift = int64(shift_number)
 	order_master.DiscountAmt = order.Discount
+	if order.PaymentTypeId == 3 {
+		order_master.DiscountAmt = 0
+		order_master.OrderTotalAmt = 0
+	} else {
+		order_master.OrderTotalAmt = order.OrderTotalAmount
+	}
 	order_master.PaymentMethodId = int64(order.PaymentTypeId)
-	order_master.OrderTotalAmt = order.OrderTotalAmount
+	if order.PaymentTypeId == 2 {
+		order_master.PaymentStatus = 0 // เงินเชื่อ รอรับชำระเงินจากแอพ
+	} else {
+		order_master.PaymentStatus = 1 // เงินสด / สดโอน / ฟรี
+	}
 	order_master.Latlong = order.Latlong
 
 	tx := db.connect.Begin()
@@ -105,14 +115,17 @@ func (db *orderRepository) CreateOrder(order entity.OrderCreate) entity.OrderCre
 			continue
 		}
 
+		line_price := data[i].Price
 		line_total := (data[i].Qty * data[i].Price)
 		var is_free int = 0
 		if order.PaymentTypeId == 3 {
 			is_free = 1
+			line_price = 0
+			line_total = 0
 		}
 
 		var payment_method_new_id = int64(order.PaymentTypeId)
-		if order.Image != "" {
+		if order.PaymentTypeId == 1 && order.Image != "" {
 			payment_method_new_id = 4
 		}
 
@@ -121,7 +134,7 @@ func (db *orderRepository) CreateOrder(order entity.OrderCreate) entity.OrderCre
 			CustomerId:           int64(order.CustomerId),
 			ProductId:            int64(data[i].ProductId),
 			Qty:                  data[i].Qty,
-			Price:                data[i].Price,
+			Price:                line_price,
 			LineTotal:            line_total,
 			PriceGroupId:         int64(data[i].PriceGroupId),
 			Status:               1,
@@ -143,7 +156,7 @@ func (db *orderRepository) CreateOrder(order entity.OrderCreate) entity.OrderCre
 		var totalPaymentAmount float64 = 0
 
 		for _, line := range orderLines {
-			if order.PaymentTypeId != 3 {
+			if order.PaymentTypeId == 1 || order.PaymentTypeId == 4 {
 				totalPaymentAmount += line.LineTotal
 			}
 
@@ -152,8 +165,8 @@ func (db *orderRepository) CreateOrder(order entity.OrderCreate) entity.OrderCre
 			}
 		}
 
-		// ทำการบันทึก Payment ครั้งเดียวต่อบิล
-		if order.PaymentTypeId != 3 {
+		// บันทึก Payment เฉพาะขายสด (1) และสดโอน (4) เท่านั้น — ขายเชื่อ (2) ต้องรอรับชำระเงินจากแอพ และฟรี (3) ไม่มีการรับชำระ
+		if (order.PaymentTypeId == 1 || order.PaymentTypeId == 4) && totalPaymentAmount > 0 {
 			err := db.AddPayment(tx, uint64(order_master.Id), order.CustomerId, totalPaymentAmount, uint64(order.CompanyId), order.BranchId, uint64(order.PaymentTypeId), order.UserId, order.Image)
 			if err != nil {
 				log.Printf("[CreateOrder] AddPayment failed: %v", err)
@@ -290,11 +303,18 @@ func (db *orderRepository) UpdateStock(tx *gorm.DB, route_id uint64, product_id 
 
 
 func (db *orderRepository) AddPayment(tx *gorm.DB, order_id uint64, customer_id uint64, amount float64, company_id uint64, branch_id uint64, payment_type_id uint64, user_id uint64, image string) error {
+	// Guard: only cash (1) and cash-transfer (4) record immediate payment_receive
+	if payment_type_id != 1 && payment_type_id != 4 {
+		return nil
+	}
+	if amount <= 0 {
+		return nil
+	}
 	var pay_amount float64 = amount // ใช้ amount รวมที่ส่งเข้ามา
 	var new_file = ""
-	var is_cash_transfer_payment = 1 // 1 cash, 2 transfer
+	var is_cash_transfer_payment = 1 // 1 cash, 4 cash-transfer
 
-	if image != "" {
+	if payment_type_id == 4 || image != "" {
 		is_cash_transfer_payment = 4
 	}
 
