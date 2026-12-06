@@ -58,19 +58,30 @@ func (db *orderController) CloseOrder(ctx *gin.Context) {
 	var OrderCloseDto dto.OrderColseDto
 	errDto := ctx.ShouldBind(&OrderCloseDto)
 	if errDto != nil {
-		fmt.Printf("%v", errDto)
-		res := "Fail to process"
-		ctx.JSON(http.StatusBadRequest, res)
+		fmt.Printf("CloseOrder bind error: %v\n", errDto)
+		ctx.JSON(http.StatusBadRequest, gin.H{
+			"status":  0,
+			"message": "Fail to process",
+			"data":    gin.H{},
+		})
 	} else {
-		// authHeader := ctx.GetHeader("Authorization")
-		// userId := db.getUserIdByToken(authHeader)
-		// convertUserId, err := strconv.ParseUint(userId, 10, 64)
-
-		// if err == nil {
-		// 	OrderDto.CreatedBy = convertUserId
-		// }
 		res := db.OrderService.CloseOrder(OrderCloseDto)
-		ctx.JSON(http.StatusCreated, res)
+		if res > 0 {
+			ctx.JSON(http.StatusCreated, gin.H{
+				"status":  1,
+				"message": "success",
+				"data": gin.H{
+					"stock":  "ok",
+					"result": res,
+				},
+			})
+		} else {
+			ctx.JSON(http.StatusInternalServerError, gin.H{
+				"status":  0,
+				"message": "close order failed",
+				"data":    gin.H{},
+			})
+		}
 	}
 }
 

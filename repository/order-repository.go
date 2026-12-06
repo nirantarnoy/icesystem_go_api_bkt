@@ -695,25 +695,35 @@ type StockTrans struct {
 }
 
 func (db *orderRepository) CloseOrder(order entity.OrderClose) int {
+	if order.RouteId == 0 {
+		log.Printf("❌ [CloseOrder] invalid route_id=0")
+		return 0
+	}
+
 	var resData int = 0
 	var orderStockQty []OrderStockQty
-	var res_update_sum bool = false
-	var res_update_boot_sum bool = false
 
 	current_date := time.Now().Local()
-	res := db.connect.Table("order_stock").Where("route_id=? and date(trans_date)=?", order.RouteId, current_date.Format("2006-01-02")).Select("product_id,avl_qty").Scan(&orderStockQty)
+	todayStr := current_date.Format("2006-01-02")
+
+	// Query grouped order_stock for today (avoid panic on DB error)
+	res := db.connect.Table("order_stock").
+		Where("route_id=? AND date(trans_date)=?", order.RouteId, todayStr).
+		Select("product_id, SUM(avl_qty) as avl_qty").
+		Group("product_id").
+		Scan(&orderStockQty)
 	if res.Error != nil {
-		panic(res.Error.Error())
+		log.Printf("❌ [CloseOrder] query order_stock error: %v", res.Error)
+		return 0
 	}
 
 	defaultWarehouse := db.getDefaultWh(int64(order.CompanyId), int64(order.BranchId))
 
 	if order.IsReturnStock == 1 {
-		var update_count int = 0
-		for i := 0; i <= len(orderStockQty)-1; i++ {
-			// if orderStockQty[i].AvlQty <= 0 {
-			// 	continue
-			// }
+		for i := 0; i < len(orderStockQty); i++ {
+			if orderStockQty[i].AvlQty <= 0 {
+				continue
+			}
 			var stockTrans StockTrans
 			stockTrans.JournalNo = db.GetReturnLastNo(order.CompanyId, order.BranchId)
 			stockTrans.TransDate = time.Now().Local()
@@ -728,107 +738,82 @@ func (db *orderRepository) CloseOrder(order entity.OrderClose) int {
 			stockTrans.CreatedBy = order.UserId
 			stockTrans.CreatedAt = uint64(time.Now().Unix())
 
-			if orderStockQty[i].AvlQty > 0 {
-				trans := db.connect.Table("stock_trans").Create(&stockTrans)
-				if trans.RowsAffected > 0 {
-					if order.IsReturnStock == 1 {
-						res_update_sum = db.updateSummary(orderStockQty[i].ProductId, uint64(defaultWarehouse), orderStockQty[i].AvlQty, order.CompanyId, order.BranchId)
-						if res_update_sum == true {
-							update_count += 1
-						}
-					} else {
-						res_update_boot_sum = db.updateBootSummary(orderStockQty[i].ProductId, order.UserId, order.RouteId, orderStockQty[i].AvlQty, order.CompanyId, order.BranchId)
-						if res_update_boot_sum == true {
-							update_count += 1
-						}
-					}
-				}
-			} else {
-				update_count += 1
+			trans := db.connect.Table("stock_trans").Create(&stockTrans)
+			if trans.Error != nil {
+				log.Printf("⚠️ [CloseOrder] create stock_trans error (product %d): %v", orderStockQty[i].ProductId, trans.Error)
+				continue
 			}
+			if trans.RowsAffected > 0 {
+				db.updateSummary(orderStockQty[i].ProductId, uint64(defaultWarehouse), orderStockQty[i].AvlQty, order.CompanyId, order.BranchId)
+			}
+		}
 
+		// Always close today's mobile orders (idempotent: RowsAffected == 0 if already closed or no orders is still OK when err == nil)
+		resOrderUpdate := db.connect.Table("orders").
+			Where("order_channel_id=? AND date(order_date)=? AND sale_from_mobile=1", order.RouteId, todayStr).
+			Updates(map[string]interface{}{"status": 100, "order_shift": 0})
+		if resOrderUpdate.Error != nil {
+			log.Printf("❌ [CloseOrder] update orders error: %v", resOrderUpdate.Error)
+			return 0
 		}
-		if update_count > 0 {
-			// update orders
-			res_order_update := db.connect.Table("orders").Where("order_channel_id=? and date(order_date) =? and sale_from_mobile=1", order.RouteId, current_date.Format("2006-01-02")).Updates(map[string]interface{}{"status": 100, "order_shift": 0})
-			if res_order_update.RowsAffected > 0 {
-				resData += 1
-			}
-			// update order stock
-			res_stock_update := db.connect.Table("order_stock").Where("route_id=? and date(trans_date)=?", order.RouteId, current_date.Format("2006-01-02")).Update("avl_qty", 0)
-			if res_stock_update.RowsAffected > 0 {
-				resData += 1
-			}
+
+		// Zero out today's order_stock avl_qty
+		resStockUpdate := db.connect.Table("order_stock").
+			Where("route_id=? AND date(trans_date)=?", order.RouteId, todayStr).
+			Update("avl_qty", 0)
+		if resStockUpdate.Error != nil {
+			log.Printf("❌ [CloseOrder] update order_stock error: %v", resStockUpdate.Error)
+			return 0
 		}
+
+		resData = 1
 	} else {
-		var update_count int = 0
-		for i := 0; i <= len(orderStockQty)-1; i++ {
-			// if orderStockQty[i].AvlQty <= 0 {
-			// 	continue
-			// }
-			// 	var stockTrans StockTrans
-			// 	stockTrans.JournalNo = db.GetReturnLastNo(order.CompanyId, order.BranchId)
-			// 	stockTrans.TransDate = time.Now().Local()
-			// 	stockTrans.ProductId = orderStockQty[i].ProductId
-			// 	stockTrans.Qty = orderStockQty[i].AvlQty
-			// 	stockTrans.WarehouseId = uint64(defaultWarehouse)
-			// 	stockTrans.StockType = 1
-			// 	stockTrans.ActivityTypeId = 7
-			// 	stockTrans.Company_id = order.CompanyId
-			// 	stockTrans.BranchId = order.BranchId
-			// 	stockTrans.TransRefId = order.RouteId
-
-			// 	trans := db.connect.Table("stock_trans").Create(&stockTrans)
-			// 	if trans.RowsAffected > 0 {
-
-			res_update_boot_sum = db.updateBootSummary(orderStockQty[i].ProductId, order.UserId, order.RouteId, orderStockQty[i].AvlQty, order.CompanyId, order.BranchId)
-			if res_update_boot_sum == true {
-				update_count += 1
+		for i := 0; i < len(orderStockQty); i++ {
+			if orderStockQty[i].AvlQty <= 0 {
+				continue
 			}
+			db.updateBootSummary(orderStockQty[i].ProductId, order.UserId, order.RouteId, orderStockQty[i].AvlQty, order.CompanyId, order.BranchId)
 		}
-		if update_count > 0 {
-			// update orders
-			res_order_update := db.connect.Table("orders").Where("order_channel_id=? and date(order_date) =? and sale_from_mobile=1", order.RouteId, current_date.Format("2006-01-02")).Updates(map[string]interface{}{"status": 100, "order_shift": 0})
-			if res_order_update.RowsAffected > 0 {
-				resData += 1
-			}
+
+		// Always close today's mobile orders (idempotent)
+		resOrderUpdate := db.connect.Table("orders").
+			Where("order_channel_id=? AND date(order_date)=? AND sale_from_mobile=1", order.RouteId, todayStr).
+			Updates(map[string]interface{}{"status": 100, "order_shift": 0})
+		if resOrderUpdate.Error != nil {
+			log.Printf("❌ [CloseOrder] update orders (no return) error: %v", resOrderUpdate.Error)
+			return 0
 		}
-		// }
+
+		resData = 1
 	}
-	//return defaultWarehouse
-
-	// send line notify
 
 	if resData > 0 {
-		// client := resty.New()
-		// var result map[string]string
-		// json.Unmarshal([]byte(`{
-		// 	   "message": "ทดสอบจบขายตัวใหม่",
-		// 	 "stickerId": "125",
-		// 	   "stickerPackageId": "1"
-		// }`), &result)
-		// resp, err := client.R().
-		// 	SetHeader("Authorization", "Bearer NY1xHWO4Qa6EWGA25AKuQVeHwSwpeTEPpCGE3pYB5qT").
-		// 	SetFormData(result).Post("https://notify-api.line.me/api/notify")
-		// if err != nil {
-		// 	log.Fatalf("ERROR LINE Notify API: %s", err)
-		// }
-		// println(resp.StatusCode())
-		params := url.Values{}
-		params.Add("route_id", strconv.Itoa(int(order.RouteId)))
-		params.Add("company_id", strconv.Itoa(int(order.CompanyId)))
-		params.Add("branch_id", strconv.Itoa(int(order.BranchId)))
-		params.Add("user_id", strconv.Itoa(int(order.UserId)))
+		// Update login_route_log directly (best-effort)
+		db.connect.Table("login_route_log").
+			Where("route_id=? AND date(login_date)=?", order.RouteId, todayStr).
+			Updates(map[string]interface{}{"logout_date": time.Now().Local(), "status": 2})
 
-		//resp, err := http.PostForm("http://141.98.19.240/icesystem/frontend/web/api/order/createnotifyclose", params) // NKY
-		//resp, err := http.PostForm("http://103.253.73.108/icesystem/frontend/web/api/order/createnotifyclose", params) // NKY
-		resp, err := http.PostForm("http://103.13.28.31/icesystem/frontend/web/api/order/createnotifyclose", params) // BKT
-		if err != nil {
-			panic("api error")
-		}
+		// Send notify asynchronously with timeout so Telegram/PHP delay NEVER blocks or panics CloseOrder
+		routeIdStr := strconv.Itoa(int(order.RouteId))
+		companyIdStr := strconv.Itoa(int(order.CompanyId))
+		branchIdStr := strconv.Itoa(int(order.BranchId))
+		userIdStr := strconv.Itoa(int(order.UserId))
+		go func() {
+			params := url.Values{}
+			params.Add("route_id", routeIdStr)
+			params.Add("company_id", companyIdStr)
+			params.Add("branch_id", branchIdStr)
+			params.Add("user_id", userIdStr)
 
-		defer resp.Body.Close()
-	} 
+			client := &http.Client{Timeout: 10 * time.Second}
+			resp, err := client.PostForm("http://103.13.28.31/icesystem/frontend/web/api/order/createnotifyclose", params)
+			if err != nil {
+				log.Printf("⚠️ [CloseOrder] async notify failed (ignored): %v", err)
+				return
+			}
+			defer resp.Body.Close()
+		}()
+	}
 
 	return resData
 }
@@ -865,13 +850,13 @@ type SaleRouteDailyClose struct {
 	CreatedBy  uint64  `json:"created_by"`
 }
 type SaleRouteDailyClose2 struct {
-	TransDate  uint64  `json:"trans_date"`
-	ProductId  uint64  `json:"product_id"`
-	Qty        float64 `json:"qty"`
-	CompanyId  uint64  `json:"company_id"`
-	BranchId   uint64  `json:"branch_id"`
-	RouteId    uint64  `json:"route_id"`
-	OrderShift uint64  `json:"order_shift"`
+	TransDate  time.Time `json:"trans_date"`
+	ProductId  uint64    `json:"product_id"`
+	Qty        float64   `json:"qty"`
+	CompanyId  uint64    `json:"company_id"`
+	BranchId   uint64    `json:"branch_id"`
+	RouteId    uint64    `json:"route_id"`
+	OrderShift uint64    `json:"order_shift"`
 }
 
 func (db *orderRepository) updateSummary(product_id uint64, warehouse_id uint64, return_qty float64, company_id uint64, branch_id uint64) bool {
@@ -923,10 +908,11 @@ func (db *orderRepository) updateBootSummary(product_id uint64, user_id uint64, 
 	}
 	if findData.Id > 0 {
 		resupdate := db.connect.Table("sale_route_daily_close").Where("id=?", findData.Id).Updates(map[string]interface{}{"qty": qty, "trans_date": time.Now().Local()})
-		if resupdate.RowsAffected > 0 {
+		if resupdate.Error == nil {
 			resData = true
 		}
 	} else {
+		saleDailyClose.TransDate = time.Now().Local()
 		saleDailyClose.RouteId = route_id
 		saleDailyClose.ProductId = product_id
 		saleDailyClose.Qty = qty
@@ -935,7 +921,7 @@ func (db *orderRepository) updateBootSummary(product_id uint64, user_id uint64, 
 		saleDailyClose.OrderShift = orderShift
 
 		resnew := db.connect.Table("sale_route_daily_close").Create(&saleDailyClose)
-		if resnew.RowsAffected > 0 {
+		if resnew.Error == nil && resnew.RowsAffected > 0 {
 			resData = true
 		}
 	}
@@ -999,14 +985,19 @@ func (db *orderRepository) GetReturnLastNo(company_id uint64, branch_id uint64) 
 			pre = pre + full_day
 		}
 		prefix = pre + "-"
-		cnum = max_journal_no.JournalNo[10:len(max_journal_no.JournalNo)]
-		// cnum = "000"
-		if cnumx, err := strconv.ParseInt(cnum, 10, 64); err != nil {
-			panic(err)
+		dashIdx := strings.LastIndex(max_journal_no.JournalNo, "-")
+		if dashIdx != -1 && dashIdx+1 < len(max_journal_no.JournalNo) {
+			cnum = max_journal_no.JournalNo[dashIdx+1:]
+		} else if len(max_journal_no.JournalNo) > 10 {
+			cnum = max_journal_no.JournalNo[10:]
 		} else {
-			//print("okk")
+			cnum = "0000"
+		}
+		if cnumx, err := strconv.ParseInt(cnum, 10, 64); err != nil {
+			log.Printf("⚠️ [GetReturnLastNo] parse sequence error from '%s': %v", max_journal_no.JournalNo, err)
+			cnum3 = 1
+		} else {
 			cnum3 = cnumx + 1
-			// cnum2 = cnumx
 		}
 		//cnum3 = cnum2 + 1
 
